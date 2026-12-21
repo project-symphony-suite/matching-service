@@ -1,6 +1,6 @@
 # Matching Service
 
-Go service scaffold for the ride matching context. It currently provides operational endpoints and shared middleware only. Candidate selection, offers, matching state, and Location Service calls remain planned work.
+Go service for the ride matching context. Phase 3 provides validated ride request, read, match, and cancel transitions over in-memory state. Candidate selection against Location Service and Redis/PostgreSQL persistence remain follow-up integration work.
 
 ## Requirements
 
@@ -30,6 +30,10 @@ HTTP_ADDR=:8080 go run ./cmd/matching-service
 - `GET /health`: process health
 - `GET /ready`: process readiness
 - `GET /metrics`: Prometheus text format
+- `POST /v1/rides/request`: JSON `{ "userId", "pickupLat", "pickupLng" }` creates a requested ride.
+- `GET /v1/rides/{id}`: reads current ride state.
+- `POST /v1/rides/{id}/accept`: transitions requested to matched.
+- `POST /v1/rides/{id}/cancel`: transitions requested to cancelled.
 
 All responses include a generated `X-Request-ID`; request logs use structured JSON. No matching domain endpoints are implemented yet.
 
