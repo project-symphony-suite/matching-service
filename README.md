@@ -1,6 +1,6 @@
 # Matching Service
 
-Go service for the ride matching context. Phase 3 provides validated ride request, read, match, and cancel transitions over in-memory state. Candidate selection against Location Service and Redis/PostgreSQL persistence remain follow-up integration work.
+Go service for the ride matching context. Phase 3 provides validated ride request, read, match, and cancel transitions over in-memory state. A bounded HTTP client queries Location Service and selects the nearest available driver; when Location is unavailable, the request remains pending. Redis/PostgreSQL state persistence is Phase 4 work.
 
 ## Requirements
 
@@ -23,14 +23,14 @@ make hooks
 HTTP_ADDR=:8080 go run ./cmd/matching-service
 ```
 
-`HTTP_ADDR` defaults to `:8080` and is validated at startup. `/ready` is process-only until Redis, PostgreSQL, and the Location API are implemented in later phases.
+`HTTP_ADDR` defaults to `:8080`; `LOCATION_SERVICE_URL` defaults to `http://location-service:8080`. The Location API call has a 1.5 second timeout. `/ready` remains process-only until Redis and PostgreSQL are introduced in Phase 4.
 
 ## Endpoints
 
 - `GET /health`: process health
 - `GET /ready`: process readiness
 - `GET /metrics`: Prometheus text format
-- `POST /v1/rides/request`: JSON `{ "userId", "pickupLat", "pickupLng" }` creates a requested ride.
+- `POST /v1/rides/request`: JSON `{ "userId", "pickupLat", "pickupLng" }` creates a ride and marks it matched when a nearby driver is found; otherwise it remains requested.
 - `GET /v1/rides/{id}`: reads current ride state.
 - `POST /v1/rides/{id}/accept`: transitions requested to matched.
 - `POST /v1/rides/{id}/cancel`: transitions requested to cancelled.

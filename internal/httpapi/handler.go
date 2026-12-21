@@ -1,19 +1,62 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
 	"sync"
+	"time"
 )
 
 // NewHandler returns the service's basic operational endpoints.
 type Ride struct {
-	ID     string `json:"id"`
-	UserID string `json:"userId"`
-	Status string `json:"status"`
+	ID       string `json:"id"`
+	UserID   string `json:"userId"`
+	Status   string `json:"status"`
+	DriverID string `json:"driverId,omitempty"`
+}
+
+type Candidate struct {
+	DriverID   string  `json:"driverId"`
+	DistanceKM float64 `json:"distanceKm"`
+}
+type LocationClient interface {
+	Nearby(context.Context, float64, float64) ([]Candidate, error)
+}
+type httpLocationClient struct {
+	baseURL string
+	client  *http.Client
+}
+
+func (c httpLocationClient) Nearby(ctx context.Context, lat, lng float64) ([]Candidate, error) {
+	endpoint := c.baseURL + "/v1/location/nearby?lat=" + strconv.FormatFloat(lat, 'f', -1, 64) + "&lng=" + strconv.FormatFloat(lng, 'f', -1, 64) + "&radiusKm=5"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	response, err := c.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("location service returned %d", response.StatusCode)
+	}
+	var payload struct {
+		Items []Candidate `json:"items"`
+	}
+	if err := json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&payload); err != nil {
+		return nil, err
+	}
+	return payload.Items, nil
 }
 
 var rides = struct {
@@ -22,18 +65,22 @@ var rides = struct {
 }{items: map[string]Ride{}}
 
 func NewHandler() http.Handler {
+	return NewHandlerWithLocationClient(httpLocationClient{baseURL: strings.TrimRight(envOr("LOCATION_SERVICE_URL", "http://location-service:8080"), "/"), client: &http.Client{Timeout: 1500 * time.Millisecond}})
+}
+
+func NewHandlerWithLocationClient(locationClient LocationClient) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", statusHandler)
 	mux.HandleFunc("GET /ready", statusHandler)
 	mux.HandleFunc("GET /metrics", metricsHandler)
-	mux.HandleFunc("POST /v1/rides/request", requestRide)
+	mux.HandleFunc("POST /v1/rides/request", func(w http.ResponseWriter, r *http.Request) { requestRide(w, r, locationClient) })
 	mux.HandleFunc("GET /v1/rides/{id}", getRide)
 	mux.HandleFunc("POST /v1/rides/{id}/accept", transitionRide("matched"))
 	mux.HandleFunc("POST /v1/rides/{id}/cancel", transitionRide("cancelled"))
 	return requestIDMiddleware(mux)
 }
 
-func requestRide(w http.ResponseWriter, r *http.Request) {
+func requestRide(w http.ResponseWriter, r *http.Request, locationClient LocationClient) {
 	var input struct {
 		UserID    string  `json:"userId"`
 		PickupLat float64 `json:"pickupLat"`
@@ -52,10 +99,22 @@ func requestRide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ride := Ride{ID: hex.EncodeToString(id[:]), UserID: input.UserID, Status: "requested"}
+	if candidates, err := locationClient.Nearby(r.Context(), input.PickupLat, input.PickupLng); err == nil && len(candidates) > 0 {
+		sort.Slice(candidates, func(i, j int) bool { return candidates[i].DistanceKM < candidates[j].DistanceKM })
+		ride.Status = "matched"
+		ride.DriverID = candidates[0].DriverID
+	}
 	rides.Lock()
 	rides.items[ride.ID] = ride
 	rides.Unlock()
 	writeJSON(w, 201, ride)
+}
+
+func envOr(key, fallback string) string {
+	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+		return value
+	}
+	return fallback
 }
 func getRide(w http.ResponseWriter, r *http.Request) {
 	rides.RLock()

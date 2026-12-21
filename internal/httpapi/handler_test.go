@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -78,7 +79,7 @@ func TestRequestIDIsGenerated(t *testing.T) {
 }
 
 func TestRideRequestLifecycle(t *testing.T) {
-	handler := NewHandler()
+	handler := NewHandlerWithLocationClient(fakeLocationClient{})
 	created := httptest.NewRecorder()
 	handler.ServeHTTP(created, httptest.NewRequest(http.MethodPost, "/v1/rides/request", strings.NewReader(`{"userId":"rider-1","pickupLat":37.7,"pickupLng":-122.4}`)))
 	if created.Code != http.StatusCreated {
@@ -97,5 +98,29 @@ func TestRideRequestLifecycle(t *testing.T) {
 	handler.ServeHTTP(duplicate, httptest.NewRequest(http.MethodPost, "/v1/rides/"+ride.ID+"/cancel", nil))
 	if duplicate.Code != http.StatusConflict {
 		t.Fatalf("transition status = %d, want conflict", duplicate.Code)
+	}
+}
+
+type fakeLocationClient struct{}
+
+func (fakeLocationClient) Nearby(context.Context, float64, float64) ([]Candidate, error) {
+	return nil, nil
+}
+
+type candidateLocationClient struct{}
+
+func (candidateLocationClient) Nearby(context.Context, float64, float64) ([]Candidate, error) {
+	return []Candidate{{DriverID: "driver-1", DistanceKM: 0.4}, {DriverID: "driver-2", DistanceKM: 1.2}}, nil
+}
+
+func TestRideRequestSelectsNearestDriver(t *testing.T) {
+	response := httptest.NewRecorder()
+	NewHandlerWithLocationClient(candidateLocationClient{}).ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/v1/rides/request", strings.NewReader(`{"userId":"rider-2","pickupLat":1,"pickupLng":2}`)))
+	var ride Ride
+	if err := json.Unmarshal(response.Body.Bytes(), &ride); err != nil {
+		t.Fatal(err)
+	}
+	if ride.Status != "matched" || ride.DriverID != "driver-1" {
+		t.Fatalf("ride = %+v, want nearest driver", ride)
 	}
 }
