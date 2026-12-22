@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,7 +13,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -59,28 +59,38 @@ func (c httpLocationClient) Nearby(ctx context.Context, lat, lng float64) ([]Can
 	return payload.Items, nil
 }
 
-var rides = struct {
-	sync.RWMutex
-	items map[string]Ride
-}{items: map[string]Ride{}}
-
 func NewHandler() http.Handler {
-	return NewHandlerWithLocationClient(httpLocationClient{baseURL: strings.TrimRight(envOr("LOCATION_SERVICE_URL", "http://location-service:8080"), "/"), client: &http.Client{Timeout: 1500 * time.Millisecond}})
+	return NewHandlerWithRideStore(NewMemoryRideStore())
 }
 
 func NewHandlerWithLocationClient(locationClient LocationClient) http.Handler {
+	return NewHandlerWithDependencies(locationClient, NewMemoryRideStore())
+}
+
+// NewHandlerWithRideStore wires the configured Location client and matching state store.
+func NewHandlerWithRideStore(store RideStore) http.Handler {
+	return NewHandlerWithDependencies(httpLocationClient{baseURL: strings.TrimRight(envOr("LOCATION_SERVICE_URL", "http://location-service:8080"), "/"), client: &http.Client{Timeout: 1500 * time.Millisecond}}, store)
+}
+
+func NewHandlerWithDependencies(locationClient LocationClient, store RideStore) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", statusHandler)
-	mux.HandleFunc("GET /ready", statusHandler)
+	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, r *http.Request) {
+		if err := store.Ready(r.Context()); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "matching_store_unavailable"})
+			return
+		}
+		statusHandler(w, r)
+	})
 	mux.HandleFunc("GET /metrics", metricsHandler)
-	mux.HandleFunc("POST /v1/rides/request", func(w http.ResponseWriter, r *http.Request) { requestRide(w, r, locationClient) })
-	mux.HandleFunc("GET /v1/rides/{id}", getRide)
-	mux.HandleFunc("POST /v1/rides/{id}/accept", transitionRide("matched"))
-	mux.HandleFunc("POST /v1/rides/{id}/cancel", transitionRide("cancelled"))
+	mux.HandleFunc("POST /v1/rides/request", func(w http.ResponseWriter, r *http.Request) { requestRide(w, r, locationClient, store) })
+	mux.HandleFunc("GET /v1/rides/{id}", getRide(store))
+	mux.HandleFunc("POST /v1/rides/{id}/accept", transitionRide(store, "matched"))
+	mux.HandleFunc("POST /v1/rides/{id}/cancel", transitionRide(store, "cancelled"))
 	return requestIDMiddleware(mux)
 }
 
-func requestRide(w http.ResponseWriter, r *http.Request, locationClient LocationClient) {
+func requestRide(w http.ResponseWriter, r *http.Request, locationClient LocationClient, store RideStore) {
 	var input struct {
 		UserID    string  `json:"userId"`
 		PickupLat float64 `json:"pickupLat"`
@@ -101,12 +111,23 @@ func requestRide(w http.ResponseWriter, r *http.Request, locationClient Location
 	ride := Ride{ID: hex.EncodeToString(id[:]), UserID: input.UserID, Status: "requested"}
 	if candidates, err := locationClient.Nearby(r.Context(), input.PickupLat, input.PickupLng); err == nil && len(candidates) > 0 {
 		sort.Slice(candidates, func(i, j int) bool { return candidates[i].DistanceKM < candidates[j].DistanceKM })
-		ride.Status = "matched"
-		ride.DriverID = candidates[0].DriverID
+		for _, candidate := range candidates {
+			claimed, err := store.Offer(r.Context(), ride.ID, candidate.DriverID)
+			if err != nil {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "matching_store_unavailable"})
+				return
+			}
+			if claimed {
+				ride.Status = "matched"
+				ride.DriverID = candidate.DriverID
+				break
+			}
+		}
 	}
-	rides.Lock()
-	rides.items[ride.ID] = ride
-	rides.Unlock()
+	if err := store.Create(r.Context(), ride); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "matching_store_unavailable"})
+		return
+	}
 	writeJSON(w, 201, ride)
 }
 
@@ -116,33 +137,35 @@ func envOr(key, fallback string) string {
 	}
 	return fallback
 }
-func getRide(w http.ResponseWriter, r *http.Request) {
-	rides.RLock()
-	ride, ok := rides.items[r.PathValue("id")]
-	rides.RUnlock()
-	if !ok {
-		writeJSON(w, 404, map[string]string{"error": "ride_not_found"})
-		return
-	}
-	writeJSON(w, 200, ride)
-}
-func transitionRide(status string) http.HandlerFunc {
+func getRide(store RideStore) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		rides.Lock()
-		defer rides.Unlock()
-		id := r.PathValue("id")
-		ride, ok := rides.items[id]
-		if !ok {
-			writeJSON(w, 404, map[string]string{"error": "ride_not_found"})
+		ride, err := store.Get(r.Context(), r.PathValue("id"))
+		if err != nil {
+			writeStoreError(w, err)
 			return
 		}
-		if ride.Status != "requested" {
-			writeJSON(w, 409, map[string]string{"error": "ride_not_transitionable"})
+		writeJSON(w, http.StatusOK, ride)
+	}
+}
+func transitionRide(store RideStore, status string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ride, err := store.Transition(r.Context(), r.PathValue("id"), status)
+		if err != nil {
+			writeStoreError(w, err)
 			return
 		}
-		ride.Status = status
-		rides.items[id] = ride
-		writeJSON(w, 200, ride)
+		writeJSON(w, http.StatusOK, ride)
+	}
+}
+
+func writeStoreError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, errRideNotFound):
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "ride_not_found"})
+	case errors.Is(err, errRideConflict):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "ride_not_transitionable"})
+	default:
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "matching_store_unavailable"})
 	}
 }
 func writeJSON(w http.ResponseWriter, status int, value any) {

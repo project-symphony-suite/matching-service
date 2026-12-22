@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -122,5 +123,38 @@ func TestRideRequestSelectsNearestDriver(t *testing.T) {
 	}
 	if ride.Status != "matched" || ride.DriverID != "driver-1" {
 		t.Fatalf("ride = %+v, want nearest driver", ride)
+	}
+}
+
+func TestRideRequestsAvoidAnAlreadyOfferedDriver(t *testing.T) {
+	handler := NewHandlerWithLocationClient(candidateLocationClient{})
+	for _, driver := range []string{"driver-1", "driver-2"} {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/v1/rides/request", strings.NewReader(`{"userId":"rider","pickupLat":1,"pickupLng":2}`)))
+		var ride Ride
+		if err := json.Unmarshal(response.Body.Bytes(), &ride); err != nil || ride.DriverID != driver {
+			t.Fatalf("ride = %+v, error = %v, want %s", ride, err, driver)
+		}
+	}
+}
+
+type failingRideStore struct{ RideStore }
+
+func (failingRideStore) Ready(context.Context) error { return errors.New("redis unavailable") }
+func (failingRideStore) Offer(context.Context, string, string) (bool, error) {
+	return false, errors.New("redis unavailable")
+}
+
+func TestMatchingStoreFailureFailsClosed(t *testing.T) {
+	handler := NewHandlerWithDependencies(candidateLocationClient{}, failingRideStore{NewMemoryRideStore()})
+	for _, request := range []*http.Request{
+		httptest.NewRequest(http.MethodGet, "/ready", nil),
+		httptest.NewRequest(http.MethodPost, "/v1/rides/request", strings.NewReader(`{"userId":"rider","pickupLat":1,"pickupLng":2}`)),
+	} {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s status = %d, want 503", request.URL.Path, response.Code)
+		}
 	}
 }

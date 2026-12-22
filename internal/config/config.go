@@ -10,6 +10,7 @@ import (
 // Config contains the runtime settings for the matching service.
 type Config struct {
 	HTTPAddr string
+	RedisURL string
 }
 
 // Load reads and validates runtime settings from the environment.
@@ -26,5 +27,5 @@ func Load() (Config, error) {
 	if err != nil || portNumber < 1 || portNumber > 65535 {
 		return Config{}, fmt.Errorf("invalid HTTP_ADDR %q: port must be between 1 and 65535", addr)
 	}
-	return Config{HTTPAddr: addr}, nil
+	return Config{HTTPAddr: addr, RedisURL: os.Getenv("REDIS_URL")}, nil
 }

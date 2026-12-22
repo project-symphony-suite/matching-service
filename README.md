@@ -1,6 +1,6 @@
 # Matching Service
 
-Go service for the ride matching context. Phase 3 provides validated ride request, read, match, and cancel transitions over in-memory state. A bounded HTTP client queries Location Service and selects the nearest available driver; when Location is unavailable, the request remains pending. Redis/PostgreSQL state persistence is Phase 4 work.
+Go service for the ride matching context. A bounded HTTP client queries Location Service and selects the nearest available driver; when Location is unavailable, the request remains pending. With `REDIS_URL`, ride state and atomic driver offers are shared across instances with short TTLs. Without it, an in-memory adapter supports isolated development.
 
 ## Requirements
 
@@ -23,7 +23,7 @@ make hooks
 HTTP_ADDR=:8080 go run ./cmd/matching-service
 ```
 
-`HTTP_ADDR` defaults to `:8080`; `LOCATION_SERVICE_URL` defaults to `http://location-service:8080`. The Location API call has a 1.5 second timeout. `/ready` remains process-only until Redis and PostgreSQL are introduced in Phase 4.
+`HTTP_ADDR` defaults to `:8080`; `LOCATION_SERVICE_URL` defaults to `http://location-service:8080`. The Location API call has a 1.5 second timeout. The example `REDIS_URL` targets the local Compose Redis service. `/ready` checks configured Redis connectivity.
 
 ## Endpoints
 
@@ -35,7 +35,9 @@ HTTP_ADDR=:8080 go run ./cmd/matching-service
 - `POST /v1/rides/{id}/accept`: transitions requested to matched.
 - `POST /v1/rides/{id}/cancel`: transitions requested to cancelled.
 
-All responses include a generated `X-Request-ID`; request logs use structured JSON. No matching domain endpoints are implemented yet.
+All responses include a generated `X-Request-ID`; request logs use structured JSON.
+
+Ride state expires after five minutes. An atomic Redis script claims a driver and records an offer for 30 seconds; competing requests try the next candidate. Redis failures return `503` rather than assigning a driver without a lock. Keys use `ps:matching:` and hashed identifiers. This adapter targets the local standalone Redis instance; Redis Cluster would require colocated script keys.
 
 ## Quality gates
 
@@ -52,6 +54,7 @@ make check
 ```
 
 The hooks run local quality checks. Do not bypass them with `--no-verify`.
+`make test-integration` requires local Redis and verifies shared offers, transitions, and expiry across two clients.
 
 ## Container
 
@@ -62,4 +65,4 @@ docker run --rm -p 8080:8080 -e HTTP_ADDR=:8080 matching-service:local
 
 ## Data and boundaries
 
-The service will own matching requests, offers, assignment state, and audit records. Redis will hold hot matching state, with PostgreSQL for durable state/audit. It will call Location Service through its API; it must not read another service's database. No external provider integration is implemented in this scaffold.
+The service owns matching requests and offers in Redis. Durable assignment/audit records remain future workflow work. It calls Location Service through its API and must not read another service's database.
