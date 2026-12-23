@@ -13,7 +13,7 @@ Install the pinned quality tools:
 ```sh
 go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
 go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
-go install github.com/gitleaks/gitleaks/v8@v8.30.1
+go install github.com/zricethezav/gitleaks/v8@v8.30.1
 ```
 
 ## Run
@@ -66,3 +66,15 @@ docker run --rm -p 8080:8080 -e HTTP_ADDR=:8080 matching-service:local
 ## Data and boundaries
 
 The service owns matching requests and offers in Redis. Durable assignment/audit records remain future workflow work. It calls Location Service through its API and must not read another service's database.
+
+## Pull request quality
+
+The **Required quality** job runs on pull requests and merge queue updates. It starts a disposable Redis instance. Reproduce the checks with that dependency running:
+
+```sh
+make check test-integration
+gitleaks git --redact --no-banner .
+make scan-image
+```
+
+Use a full Git checkout for history scanning. Docker pulls Trivy 0.69.3 automatically. Trivy caches its vulnerability database in the local Docker volume `symphony-trivy-db` and has a 15-minute timeout. The image scan rejects high and critical vulnerabilities, including those without a fix. A failed tool installation, unavailable database, or failed scan blocks the job.
