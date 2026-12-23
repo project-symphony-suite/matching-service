@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"sort"
@@ -46,7 +47,14 @@ func (c httpLocationClient) Nearby(ctx context.Context, lat, lng float64) ([]Can
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = response.Body.Close() }()
+	if response == nil || response.Body == nil {
+		return nil, fmt.Errorf("empty location response")
+	}
+	defer func() {
+		if err := response.Body.Close(); err != nil {
+			slog.Error("close location response", "error", err)
+		}
+	}()
 	if response.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("location service returned %d", response.StatusCode)
 	}
@@ -171,20 +179,35 @@ func writeStoreError(w http.ResponseWriter, err error) {
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(value)
+	if err := json.NewEncoder(w).Encode(value); err != nil {
+		slog.Error("write response", "error", err)
+		return
+	}
 }
 
 func statusHandler(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(`{"status":"ok"}`))
+	if _, err := w.Write([]byte(`{"status":"ok"}`)); err != nil {
+		slog.Error("write response", "error", err)
+		return
+	}
 }
 
 func metricsHandler(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-	_, _ = fmt.Fprintln(w, "# HELP matching_service_up Whether the matching service is running.")
-	_, _ = fmt.Fprintln(w, "# TYPE matching_service_up gauge")
-	_, _ = fmt.Fprintln(w, "matching_service_up 1")
+	if _, err := fmt.Fprintln(w, "# HELP matching_service_up Whether the matching service is running."); err != nil {
+		slog.Error("write response", "error", err)
+		return
+	}
+	if _, err := fmt.Fprintln(w, "# TYPE matching_service_up gauge"); err != nil {
+		slog.Error("write response", "error", err)
+		return
+	}
+	if _, err := fmt.Fprintln(w, "matching_service_up 1"); err != nil {
+		slog.Error("write response", "error", err)
+		return
+	}
 }
 
 func requestIDMiddleware(next http.Handler) http.Handler {

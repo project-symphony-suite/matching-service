@@ -22,18 +22,40 @@ func TestRedisRideStoreSharesOffersTransitionsAndExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = first.Close() })
+	t.Cleanup(func() {
+		if err := first.Close(); err != nil {
+			t.Errorf("cleanup failed: %v", err)
+		}
+	})
 	second, err := NewRedisRideStore(ctx, address)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = second.Close() })
+	t.Cleanup(func() {
+		if err := second.Close(); err != nil {
+			t.Errorf("cleanup failed: %v", err)
+		}
+	})
 	id := fmt.Sprintf("phase4-%d", time.Now().UnixNano())
 	driver := id + "-driver"
 	t.Cleanup(func() {
-		_ = first.client.Del(context.Background(), storeKey("ride", id), storeKey("offer", id), storeKey("driver-lock", driver)).Err()
+		if err := first.client.Del(context.Background(), storeKey("ride", id), storeKey("offer", id), storeKey("driver-lock", driver)).Err(); err != nil {
+			t.Errorf("cleanup failed: %v", err)
+		}
 	})
 	if err := first.Create(ctx, Ride{ID: id, UserID: "synthetic", Status: "requested"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Ready(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ride, err := second.Get(ctx, id); err != nil || ride.ID != id {
+		t.Fatalf("stored ride %v: %v", ride, err)
+	}
+	if _, err := second.Get(ctx, id+"-missing"); !errors.Is(err, errRideNotFound) {
+		t.Fatal(err)
+	}
+	if _, err := second.Transition(ctx, id+"-missing", "matched"); !errors.Is(err, errRideNotFound) {
 		t.Fatal(err)
 	}
 	if claimed, err := first.Offer(ctx, id, driver); err != nil || !claimed {
@@ -58,5 +80,9 @@ func TestRedisRideStoreSharesOffersTransitionsAndExpiry(t *testing.T) {
 	if claimed, err := second.Offer(ctx, id+"-other", driver); err != nil || !claimed {
 		t.Fatalf("offer after expiry = %t, %v", claimed, err)
 	}
-	t.Cleanup(func() { _ = first.client.Del(context.Background(), storeKey("offer", id+"-other")).Err() })
+	t.Cleanup(func() {
+		if err := first.client.Del(context.Background(), storeKey("offer", id+"-other")).Err(); err != nil {
+			t.Errorf("cleanup failed: %v", err)
+		}
+	})
 }

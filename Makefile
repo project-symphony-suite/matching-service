@@ -8,7 +8,8 @@ fmt-check:
 	@test -z "$$(gofmt -l $$(find . -name '*.go' -not -path './vendor/*'))" || { gofmt -l $$(find . -name '*.go' -not -path './vendor/*'); exit 1; }
 
 lint:
-	golangci-lint run --timeout=5m
+	golangci-lint run --timeout=5m --build-tags=integration
+	nilaway -tags=integration ./...
 
 typecheck:
 	go vet ./...
@@ -18,7 +19,9 @@ test:
 	go test -race -cover ./...
 
 test-integration:
-	REDIS_URL="$${REDIS_URL:-redis://127.0.0.1:6379}" go test -tags=integration -race ./...
+	mkdir -p bin
+	REDIS_URL="$${REDIS_URL:-redis://127.0.0.1:6379}" go test -tags=integration -race -count=1 -timeout=2m -coverprofile=bin/coverage.out ./...
+	awk -f scripts/coverage.awk bin/coverage.out
 
 build:
 	mkdir -p bin
