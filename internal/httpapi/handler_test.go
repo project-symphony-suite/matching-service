@@ -13,7 +13,7 @@ import (
 func TestOperationalEndpoints(t *testing.T) {
 	for _, path := range []string{"/health", "/ready"} {
 		t.Run(path, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil)
 			res := httptest.NewRecorder()
 
 			NewHandler().ServeHTTP(res, req)
@@ -33,7 +33,7 @@ func TestOperationalEndpoints(t *testing.T) {
 }
 
 func TestMetricsEndpoint(t *testing.T) {
-	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil)
 	res := httptest.NewRecorder()
 
 	NewHandler().ServeHTTP(res, req)
@@ -47,7 +47,7 @@ func TestMetricsEndpoint(t *testing.T) {
 }
 
 func TestUnknownPathReturnsNotFound(t *testing.T) {
-	req := httptest.NewRequest(http.MethodGet, "/missing", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/missing", nil)
 	res := httptest.NewRecorder()
 
 	NewHandler().ServeHTTP(res, req)
@@ -58,7 +58,7 @@ func TestUnknownPathReturnsNotFound(t *testing.T) {
 }
 
 func TestUnsupportedMethodReturnsMethodNotAllowed(t *testing.T) {
-	req := httptest.NewRequest(http.MethodPost, "/health", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/health", nil)
 	res := httptest.NewRecorder()
 
 	NewHandler().ServeHTTP(res, req)
@@ -69,7 +69,7 @@ func TestUnsupportedMethodReturnsMethodNotAllowed(t *testing.T) {
 }
 
 func TestRequestIDIsGenerated(t *testing.T) {
-	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/health", nil)
 	res := httptest.NewRecorder()
 
 	NewHandler().ServeHTTP(res, req)
@@ -82,7 +82,7 @@ func TestRequestIDIsGenerated(t *testing.T) {
 func TestRideRequestLifecycle(t *testing.T) {
 	handler := NewHandlerWithLocationClient(fakeLocationClient{})
 	created := httptest.NewRecorder()
-	handler.ServeHTTP(created, httptest.NewRequest(http.MethodPost, "/v1/rides/request", strings.NewReader(`{"userId":"rider-1","pickupLat":37.7,"pickupLng":-122.4}`)))
+	handler.ServeHTTP(created, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/rides/request", strings.NewReader(`{"userId":"rider-1","pickupLat":37.7,"pickupLng":-122.4}`)))
 	if created.Code != http.StatusCreated {
 		t.Fatalf("create status = %d, body=%s", created.Code, created.Body.String())
 	}
@@ -91,12 +91,12 @@ func TestRideRequestLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	accepted := httptest.NewRecorder()
-	handler.ServeHTTP(accepted, httptest.NewRequest(http.MethodPost, "/v1/rides/"+ride.ID+"/accept", nil))
+	handler.ServeHTTP(accepted, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/rides/"+ride.ID+"/accept", nil))
 	if accepted.Code != http.StatusOK || !strings.Contains(accepted.Body.String(), "matched") {
 		t.Fatalf("accept status = %d, body=%s", accepted.Code, accepted.Body.String())
 	}
 	duplicate := httptest.NewRecorder()
-	handler.ServeHTTP(duplicate, httptest.NewRequest(http.MethodPost, "/v1/rides/"+ride.ID+"/cancel", nil))
+	handler.ServeHTTP(duplicate, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/rides/"+ride.ID+"/cancel", nil))
 	if duplicate.Code != http.StatusConflict {
 		t.Fatalf("transition status = %d, want conflict", duplicate.Code)
 	}
@@ -116,7 +116,7 @@ func (candidateLocationClient) Nearby(context.Context, float64, float64) ([]Cand
 
 func TestRideRequestSelectsNearestDriver(t *testing.T) {
 	response := httptest.NewRecorder()
-	NewHandlerWithLocationClient(candidateLocationClient{}).ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/v1/rides/request", strings.NewReader(`{"userId":"rider-2","pickupLat":1,"pickupLng":2}`)))
+	NewHandlerWithLocationClient(candidateLocationClient{}).ServeHTTP(response, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/rides/request", strings.NewReader(`{"userId":"rider-2","pickupLat":1,"pickupLng":2}`)))
 	var ride Ride
 	if err := json.Unmarshal(response.Body.Bytes(), &ride); err != nil {
 		t.Fatal(err)
@@ -130,7 +130,7 @@ func TestRideRequestsAvoidAnAlreadyOfferedDriver(t *testing.T) {
 	handler := NewHandlerWithLocationClient(candidateLocationClient{})
 	for _, driver := range []string{"driver-1", "driver-2"} {
 		response := httptest.NewRecorder()
-		handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/v1/rides/request", strings.NewReader(`{"userId":"rider","pickupLat":1,"pickupLng":2}`)))
+		handler.ServeHTTP(response, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/rides/request", strings.NewReader(`{"userId":"rider","pickupLat":1,"pickupLng":2}`)))
 		var ride Ride
 		if err := json.Unmarshal(response.Body.Bytes(), &ride); err != nil || ride.DriverID != driver {
 			t.Fatalf("ride = %+v, error = %v, want %s", ride, err, driver)
@@ -148,8 +148,8 @@ func (failingRideStore) Offer(context.Context, string, string) (bool, error) {
 func TestMatchingStoreFailureFailsClosed(t *testing.T) {
 	handler := NewHandlerWithDependencies(candidateLocationClient{}, failingRideStore{NewMemoryRideStore()})
 	for _, request := range []*http.Request{
-		httptest.NewRequest(http.MethodGet, "/ready", nil),
-		httptest.NewRequest(http.MethodPost, "/v1/rides/request", strings.NewReader(`{"userId":"rider","pickupLat":1,"pickupLng":2}`)),
+		httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/ready", nil),
+		httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/rides/request", strings.NewReader(`{"userId":"rider","pickupLat":1,"pickupLng":2}`)),
 	} {
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, request)

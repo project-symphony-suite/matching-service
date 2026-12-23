@@ -4,7 +4,10 @@ go 1.27.0
 
 toolchain go1.27.5
 
-require github.com/redis/go-redis/v9 v9.24.1
+require (
+	github.com/redis/go-redis/v9 v9.24.1
+	go.uber.org/goleak v1.3.0
+)
 
 require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect

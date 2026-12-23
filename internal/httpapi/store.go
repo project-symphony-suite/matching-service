@@ -97,8 +97,7 @@ func NewRedisRideStore(ctx context.Context, address string) (*RedisRideStore, er
 	}
 	client := redis.NewClient(options)
 	if err := client.Ping(ctx).Err(); err != nil {
-		_ = client.Close()
-		return nil, err
+		return nil, errors.Join(err, client.Close())
 	}
 	return &RedisRideStore{client: client}, nil
 }
