@@ -9,7 +9,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestOperationalEndpoints(t *testing.T) {
@@ -94,13 +93,13 @@ func TestRideRequestLifecycle(t *testing.T) {
 	}
 	accepted := httptest.NewRecorder()
 	handler.ServeHTTP(accepted, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/rides/"+ride.ID+"/accept", nil))
-	if accepted.Code != http.StatusOK || !strings.Contains(accepted.Body.String(), "matched") {
+	if accepted.Code != http.StatusConflict || strings.Contains(accepted.Body.String(), "matched") {
 		t.Fatalf("accept status = %d, body=%s", accepted.Code, accepted.Body.String())
 	}
 	duplicate := httptest.NewRecorder()
 	handler.ServeHTTP(duplicate, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/rides/"+ride.ID+"/cancel", nil))
-	if duplicate.Code != http.StatusConflict {
-		t.Fatalf("transition status = %d, want conflict", duplicate.Code)
+	if duplicate.Code != http.StatusOK {
+		t.Fatalf("transition status = %d, want cancelled", duplicate.Code)
 	}
 }
 
@@ -143,8 +142,8 @@ func TestRideRequestsAvoidAnAlreadyOfferedDriver(t *testing.T) {
 type failingRideStore struct{ RideStore }
 
 func (failingRideStore) Ready(context.Context) error { return errors.New("redis unavailable") }
-func (failingRideStore) Offer(context.Context, string, string) (bool, error) {
-	return false, errors.New("redis unavailable")
+func (failingRideStore) Create(context.Context, Ride) error {
+	return errors.New("redis unavailable")
 }
 
 func TestMatchingStoreFailureFailsClosed(t *testing.T) {
@@ -162,7 +161,7 @@ func TestMatchingStoreFailureFailsClosed(t *testing.T) {
 }
 
 func TestRideRequestRequiresOneCompletePickup(t *testing.T) {
-	store := &memoryRideStore{rides: make(map[string]Ride), locks: make(map[string]time.Time)}
+	store := &memoryRideStore{rides: make(map[string]Ride), locks: make(map[string]reservation)}
 	handler := NewHandlerWithDependencies(candidateLocationClient{}, store)
 	post := func(body string) int {
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/rides/request", strings.NewReader(body))
@@ -209,5 +208,45 @@ func TestEligibleCandidates(t *testing.T) {
 	got := eligibleCandidates(items)
 	if len(got) != 2 || got[0].DriverID != "near" || *got[0].DistanceKM != 0 || got[1].DriverID != "edge" {
 		t.Fatalf("unexpected candidates: %v", got)
+	}
+}
+
+func TestMemoryReservationOwnership(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryRideStore()
+	ride := Ride{ID: "a", Status: "requested", DriverID: "driver"}
+	if err := store.Create(ctx, ride); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.Transition(ctx, ride.ID, "matched"); err != nil || got.DriverID != "driver" {
+		t.Fatalf("reservation: %v %v", got, err)
+	}
+	if err := store.Create(ctx, Ride{ID: "invalid", Status: "matched"}); !errors.Is(err, errRideConflict) {
+		t.Fatal("driverless match")
+	}
+}
+
+func TestCancelReleasesOnlyOwnReservation(t *testing.T) {
+	ctx := t.Context()
+	store := NewMemoryRideStore()
+	ride := Ride{ID: "a", Status: "requested", DriverID: "driver"}
+	if err := store.Create(ctx, ride); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Create(ctx, ride); !errors.Is(err, errRideConflict) {
+		t.Fatal("duplicate overwrote reservation")
+	}
+	if got, err := store.Transition(ctx, ride.ID, "cancelled"); err != nil || got.DriverID != "" {
+		t.Fatalf("cancel: %v %v", got, err)
+	}
+	ride.ID = "b"
+	if err := store.Create(ctx, ride); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Transition(ctx, "a", "cancelled"); !errors.Is(err, errRideConflict) {
+		t.Fatal("stale cancellation succeeded")
+	}
+	if got, err := store.Transition(ctx, "b", "matched"); err != nil || got.DriverID != "driver" {
+		t.Fatalf("lost reservation: %v %v", got, err)
 	}
 }

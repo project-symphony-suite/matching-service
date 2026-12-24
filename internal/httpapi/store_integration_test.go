@@ -43,7 +43,7 @@ func TestRedisRideStoreSharesOffersTransitionsAndExpiry(t *testing.T) {
 			t.Errorf("cleanup failed: %v", err)
 		}
 	})
-	if err := first.Create(ctx, Ride{ID: id, UserID: "synthetic", Status: "requested"}); err != nil {
+	if err := first.Create(ctx, Ride{ID: id, UserID: "synthetic", Status: "requested", DriverID: driver}); err != nil {
 		t.Fatal(err)
 	}
 	if err := first.Ready(ctx); err != nil {
@@ -58,16 +58,17 @@ func TestRedisRideStoreSharesOffersTransitionsAndExpiry(t *testing.T) {
 	if _, err := second.Transition(ctx, id+"-missing", "matched"); !errors.Is(err, errRideNotFound) {
 		t.Fatal(err)
 	}
-	if claimed, err := first.Offer(ctx, id, driver); err != nil || !claimed {
-		t.Fatalf("first offer = %t, %v", claimed, err)
+	other := Ride{ID: id + "-other", Status: "requested", DriverID: driver}
+	if err := second.Create(ctx, other); !errors.Is(err, errDriverBusy) {
+		t.Fatal(err)
 	}
-	if claimed, err := second.Offer(ctx, id+"-other", driver); err != nil || claimed {
-		t.Fatalf("duplicate offer = %t, %v", claimed, err)
+	if _, err := first.Get(ctx, other.ID); !errors.Is(err, errRideNotFound) {
+		t.Fatal("busy driver created ride")
 	}
 	if ttl, err := first.client.TTL(ctx, storeKey("offer", id)).Result(); err != nil || ttl <= 0 || ttl > offerTTL {
 		t.Fatalf("offer TTL = %v, %v", ttl, err)
 	}
-	if ride, err := second.Transition(ctx, id, "matched"); err != nil || ride.Status != "matched" {
+	if ride, err := second.Transition(ctx, id, "matched"); err != nil || ride.Status != "matched" || ride.DriverID != driver {
 		t.Fatalf("transition = %+v, %v", ride, err)
 	}
 	if _, err := first.Transition(ctx, id, "cancelled"); !errors.Is(err, errRideConflict) {
@@ -77,12 +78,87 @@ func TestRedisRideStoreSharesOffersTransitionsAndExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(150 * time.Millisecond)
-	if claimed, err := second.Offer(ctx, id+"-other", driver); err != nil || !claimed {
-		t.Fatalf("offer after expiry = %t, %v", claimed, err)
+	if err := second.Create(ctx, other); err != nil {
+		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := first.client.Del(context.Background(), storeKey("offer", id+"-other")).Err(); err != nil {
-			t.Errorf("cleanup failed: %v", err)
+		if err := first.client.Del(context.Background(), storeKey("ride", other.ID), storeKey("offer", other.ID)).Err(); err != nil {
+			t.Error(err)
 		}
 	})
+	if err := first.client.Del(ctx, storeKey("offer", other.ID)).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.Transition(ctx, other.ID, "matched"); !errors.Is(err, errRideConflict) {
+		t.Fatal("expired offer accepted")
+	}
+}
+
+// Simulate a transport losing the reply after Redis has committed.
+type lostCreateReply struct{ RideStore }
+
+func (s lostCreateReply) Create(ctx context.Context, ride Ride) error {
+	if err := s.RideStore.Create(ctx, ride); err != nil {
+		return err
+	}
+	return context.DeadlineExceeded
+}
+
+func TestRedisAmbiguousCreateAndReassignedDriver(t *testing.T) {
+	ctx := t.Context()
+	connect := func() *RedisRideStore {
+		store, err := NewRedisRideStore(ctx, os.Getenv("REDIS_URL"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := store.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		return store
+	}
+	first, second := connect(), connect()
+	id := fmt.Sprintf("timeout-%d", time.Now().UnixNano())
+	driver := id + "-driver"
+	ride := Ride{ID: id, Status: "requested", DriverID: driver}
+	other := Ride{ID: id + "-new", Status: "requested", DriverID: driver}
+	t.Cleanup(func() {
+		keys := append(rideKeys(id, driver), rideKeys(other.ID, driver)...)
+		if err := first.client.Del(context.Background(), keys...).Err(); err != nil {
+			t.Error(err)
+		}
+	})
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := first.Create(cancelled, ride); err == nil {
+		t.Fatal("cancelled write succeeded")
+	}
+	if n, err := second.client.Exists(ctx, rideKeys(id, driver)...).Result(); err != nil || n != 0 {
+		t.Fatalf("failed write left %d keys: %v", n, err)
+	}
+	if err := (lostCreateReply{first}).Create(ctx, ride); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	if saved, err := second.Get(ctx, id); err != nil || saved != ride {
+		t.Fatalf("lost ride: %v %v", saved, err)
+	}
+	if err := second.Create(ctx, other); !errors.Is(err, errDriverBusy) {
+		t.Fatal("lost reservation")
+	}
+	if err := second.client.Del(ctx, storeKey("driver-lock", driver)).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.Create(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.Transition(ctx, id, "matched"); !errors.Is(err, errRideConflict) {
+		t.Fatal("accepted stale reservation")
+	}
+	if _, err := first.Transition(ctx, id, "cancelled"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := second.Transition(ctx, other.ID, "matched"); err != nil || got.DriverID != driver {
+		t.Fatalf("lost competing reservation %v %v", got, err)
+	}
 }

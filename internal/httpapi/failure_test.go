@@ -38,7 +38,7 @@ func TestLocationResponses(t *testing.T) {
 func TestGetRideAndInvalidInput(t *testing.T) {
 	t.Setenv("LOCATION_SERVICE_URL", "http://example.test")
 	store := NewMemoryRideStore()
-	if err := store.Create(t.Context(), Ride{ID: "id"}); err != nil {
+	if err := store.Create(t.Context(), Ride{ID: "id", Status: "requested"}); err != nil {
 		t.Fatal(err)
 	}
 	h := NewHandlerWithRideStore(store)
