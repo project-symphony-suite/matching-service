@@ -30,7 +30,7 @@ HTTP_ADDR=:8080 go run ./cmd/matching-service
 - `GET /health`: process health
 - `GET /ready`: process readiness
 - `GET /metrics`: Prometheus text format
-- `POST /v1/rides/request`: JSON `{ "userId", "pickupLat", "pickupLng" }` creates a ride and marks it matched when a nearby driver is found; otherwise it remains requested.
+- `POST /v1/rides/request`: JSON `{ "userId", "pickupLat", "pickupLng" }` creates a ride and marks it matched when a nearby driver is found; otherwise it remains requested. Send one JSON object with a nonblank user ID and both numeric coordinates. Zero is valid. Missing or null coordinates and trailing content return 400 before matching.
 - `GET /v1/rides/{id}`: reads current ride state.
 - `POST /v1/rides/{id}/accept`: transitions requested to matched.
 - `POST /v1/rides/{id}/cancel`: transitions requested to cancelled.

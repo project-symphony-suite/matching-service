@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestOperationalEndpoints(t *testing.T) {
@@ -156,5 +157,38 @@ func TestMatchingStoreFailureFailsClosed(t *testing.T) {
 		if response.Code != http.StatusServiceUnavailable {
 			t.Fatalf("%s status = %d, want 503", request.URL.Path, response.Code)
 		}
+	}
+}
+
+func TestRideRequestRequiresOneCompletePickup(t *testing.T) {
+	store := &memoryRideStore{rides: make(map[string]Ride), locks: make(map[string]time.Time)}
+	handler := NewHandlerWithDependencies(candidateLocationClient{}, store)
+	post := func(body string) int {
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/rides/request", strings.NewReader(body))
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		return res.Code
+	}
+	const zero = `{"userId":"rider","pickupLat":0,"pickupLng":0}`
+	for _, body := range []string{
+		`{"userId":"rider"}`,
+		`{"userId":"rider","pickupLng":0}`,
+		`{"userId":"rider","pickupLat":0}`,
+		`{"userId":"rider","pickupLat":null,"pickupLng":0}`,
+		`{"userId":"rider","pickupLat":0,"pickupLng":null}`,
+		`{"userId":"  ","pickupLat":0,"pickupLng":0}`,
+		`{"userId":"rider","pickupLat":91,"pickupLng":0}`,
+		`{"userId":"rider","pickupLat":0,"pickupLng":-181}`,
+		zero + " {}", zero + " null", zero + " garbage",
+	} {
+		if got := post(body); got != http.StatusBadRequest {
+			t.Errorf("%s: got %d, want 400", body, got)
+		}
+		if len(store.rides) != 0 || len(store.locks) != 0 {
+			t.Fatalf("invalid request changed rides or driver offers: %s", body)
+		}
+	}
+	if got := post(zero + " \n"); got != http.StatusCreated || len(store.rides) != 1 || len(store.locks) != 1 {
+		t.Fatalf("explicit zero pickup: status %d, rides %d, offers %d", got, len(store.rides), len(store.locks))
 	}
 }
