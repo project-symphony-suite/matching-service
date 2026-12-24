@@ -25,9 +25,11 @@ type Ride struct {
 	DriverID string `json:"driverId,omitempty"`
 }
 
+const radiusKM = 5
+
 type Candidate struct {
-	DriverID   string  `json:"driverId"`
-	DistanceKM float64 `json:"distanceKm"`
+	DriverID   string   `json:"driverId"`
+	DistanceKM *float64 `json:"distanceKm"`
 }
 type LocationClient interface {
 	Nearby(context.Context, float64, float64) ([]Candidate, error)
@@ -38,7 +40,7 @@ type httpLocationClient struct {
 }
 
 func (c httpLocationClient) Nearby(ctx context.Context, lat, lng float64) ([]Candidate, error) {
-	endpoint := c.baseURL + "/v1/location/nearby?lat=" + strconv.FormatFloat(lat, 'f', -1, 64) + "&lng=" + strconv.FormatFloat(lng, 'f', -1, 64) + "&radiusKm=5"
+	endpoint := c.baseURL + "/v1/location/nearby?lat=" + strconv.FormatFloat(lat, 'f', -1, 64) + "&lng=" + strconv.FormatFloat(lng, 'f', -1, 64) + "&radiusKm=" + strconv.Itoa(radiusKM)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -121,8 +123,7 @@ func requestRide(w http.ResponseWriter, r *http.Request, locationClient Location
 	}
 	ride := Ride{ID: hex.EncodeToString(id[:]), UserID: input.UserID, Status: "requested"}
 	if candidates, err := locationClient.Nearby(r.Context(), *input.PickupLat, *input.PickupLng); err == nil && len(candidates) > 0 {
-		sort.Slice(candidates, func(i, j int) bool { return candidates[i].DistanceKM < candidates[j].DistanceKM })
-		for _, candidate := range candidates {
+		for _, candidate := range eligibleCandidates(candidates) {
 			claimed, err := store.Offer(r.Context(), ride.ID, candidate.DriverID)
 			if err != nil {
 				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "matching_store_unavailable"})
@@ -140,6 +141,30 @@ func requestRide(w http.ResponseWriter, r *http.Request, locationClient Location
 		return
 	}
 	writeJSON(w, 201, ride)
+}
+
+func eligibleCandidates(items []Candidate) []Candidate {
+	nearest := make(map[string]float64)
+	for _, item := range items {
+		id, distance := item.DriverID, item.DistanceKM
+		if id == "" || strings.TrimSpace(id) != id || distance == nil || !(*distance >= 0 && *distance <= radiusKM) {
+			continue
+		}
+		if previous, ok := nearest[id]; !ok || *distance < previous {
+			nearest[id] = *distance
+		}
+	}
+	result := make([]Candidate, 0, len(nearest))
+	for id, distance := range nearest {
+		result = append(result, Candidate{DriverID: id, DistanceKM: &distance})
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if *result[i].DistanceKM == *result[j].DistanceKM {
+			return result[i].DriverID < result[j].DriverID
+		}
+		return *result[i].DistanceKM < *result[j].DistanceKM
+	})
+	return result
 }
 
 func envOr(key, fallback string) string {
