@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,6 +20,7 @@ const (
 
 var (
 	errRideNotFound = errors.New("ride not found")
+	errDriverBusy   = errors.New("driver unavailable")
 	errRideConflict = errors.New("ride is not transitionable")
 )
 
@@ -27,24 +29,46 @@ type RideStore interface {
 	Create(context.Context, Ride) error
 	Get(context.Context, string) (Ride, error)
 	Transition(context.Context, string, string) (Ride, error)
-	Offer(context.Context, string, string) (bool, error)
+
 	Ready(context.Context) error
+}
+
+type reservation struct {
+	rideID  string
+	expires time.Time
+}
+
+func validAssignment(ride Ride) bool {
+	return (ride.Status == "requested" && ride.DriverID == "") || strings.TrimSpace(ride.DriverID) != ""
 }
 
 type memoryRideStore struct {
 	mu    sync.Mutex
 	rides map[string]Ride
-	locks map[string]time.Time
+	locks map[string]reservation
 }
 
 // NewMemoryRideStore returns an isolated development adapter.
 func NewMemoryRideStore() RideStore {
-	return &memoryRideStore{rides: make(map[string]Ride), locks: make(map[string]time.Time)}
+	return &memoryRideStore{rides: make(map[string]Ride), locks: make(map[string]reservation)}
 }
 
 func (s *memoryRideStore) Create(_ context.Context, ride Ride) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !validAssignment(ride) {
+		return errRideConflict
+	}
+	if _, exists := s.rides[ride.ID]; exists {
+		return errRideConflict
+	}
+	if ride.DriverID != "" {
+		now := time.Now()
+		if s.locks[ride.DriverID].expires.After(now) {
+			return errDriverBusy
+		}
+		s.locks[ride.DriverID] = reservation{ride.ID, now.Add(offerTTL)}
+	}
 	s.rides[ride.ID] = ride
 	return nil
 }
@@ -69,19 +93,20 @@ func (s *memoryRideStore) Transition(_ context.Context, id, status string) (Ride
 	if ride.Status != "requested" {
 		return Ride{}, errRideConflict
 	}
+	lock := s.locks[ride.DriverID]
+	owned := ride.DriverID != "" && lock.rideID == id && lock.expires.After(time.Now())
+	if status == "matched" && !owned {
+		return Ride{}, errRideConflict
+	}
+	if status == "cancelled" {
+		if owned {
+			delete(s.locks, ride.DriverID)
+		}
+		ride.DriverID = ""
+	}
 	ride.Status = status
 	s.rides[id] = ride
 	return ride, nil
-}
-
-func (s *memoryRideStore) Offer(_ context.Context, _ string, driverID string) (bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if until := s.locks[driverID]; until.After(time.Now()) {
-		return false, nil
-	}
-	s.locks[driverID] = time.Now().Add(offerTTL)
-	return true, nil
 }
 
 func (s *memoryRideStore) Ready(context.Context) error { return nil }
@@ -110,12 +135,45 @@ func storeKey(kind, id string) string {
 	return "ps:matching:" + kind + ":v1:" + hex.EncodeToString(digest[:])
 }
 
+// Write the ride first. A lost reply must never trigger a compensating unlock.
+// Replaying the identical creation does not extend either deadline.
+var createScript = redis.NewScript(`
+local current = redis.call('GET', KEYS[1])
+if current == ARGV[1] then return 1 end
+if current then return -1 end
+if ARGV[3] ~= '' and redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
+redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[4])
+if ARGV[3] ~= '' then
+  redis.call('SET', KEYS[2], ARGV[2], 'PX', ARGV[5])
+  redis.call('SET', KEYS[3], ARGV[3], 'PX', ARGV[5])
+end
+return 1
+`)
+
+func rideKeys(id, driver string) []string {
+	return []string{storeKey("ride", id), storeKey("driver-lock", driver), storeKey("offer", id)}
+}
+
 func (s *RedisRideStore) Create(ctx context.Context, ride Ride) error {
+	if !validAssignment(ride) {
+		return errRideConflict
+	}
 	data, err := json.Marshal(ride)
 	if err != nil {
 		return err
 	}
-	return s.client.Set(ctx, storeKey("ride", ride.ID), data, rideTTL).Err()
+	result, err := createScript.Run(ctx, s.client, rideKeys(ride.ID, ride.DriverID), data, ride.ID, ride.DriverID, rideTTL.Milliseconds(), offerTTL.Milliseconds()).Int()
+	if err != nil {
+		return err
+	}
+	switch result {
+	case 1:
+		return nil
+	case 0:
+		return errDriverBusy
+	default:
+		return errRideConflict
+	}
 }
 
 func (s *RedisRideStore) Get(ctx context.Context, id string) (Ride, error) {
@@ -136,6 +194,14 @@ local data = redis.call('GET', KEYS[1])
 if not data then return {0, ''} end
 local ride = cjson.decode(data)
 if ride.status ~= 'requested' then return {1, ''} end
+local owned = ride.driverId and ride.driverId == ARGV[2]
+  and redis.call('GET', KEYS[2]) == ARGV[3]
+  and redis.call('GET', KEYS[3]) == ride.driverId
+if ARGV[1] == 'matched' and not owned then return {1, ''} end
+if ARGV[1] == 'cancelled' then
+  if owned then redis.call('DEL', KEYS[2], KEYS[3]) end
+  ride.driverId = nil
+end
 ride.status = ARGV[1]
 local updated = cjson.encode(ride)
 redis.call('SET', KEYS[1], updated, 'KEEPTTL')
@@ -143,7 +209,12 @@ return {2, updated}
 `)
 
 func (s *RedisRideStore) Transition(ctx context.Context, id, status string) (Ride, error) {
-	result, err := transitionScript.Run(ctx, s.client, []string{storeKey("ride", id)}, status).Slice()
+	// Resolve the hashed driver key; the script rechecks both ownership directions.
+	current, err := s.Get(ctx, id)
+	if err != nil {
+		return Ride{}, err
+	}
+	result, err := transitionScript.Run(ctx, s.client, rideKeys(id, current.DriverID), status, current.DriverID, id).Slice()
 	if err != nil {
 		return Ride{}, err
 	}
@@ -166,20 +237,6 @@ func (s *RedisRideStore) Transition(ctx context.Context, id, status string) (Rid
 	default:
 		return Ride{}, errors.New("invalid transition status")
 	}
-}
-
-var offerScript = redis.NewScript(`
-if not redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[3]) then return 0 end
-redis.call('SET', KEYS[2], ARGV[2], 'PX', ARGV[3])
-return 1
-`)
-
-func (s *RedisRideStore) Offer(ctx context.Context, rideID, driverID string) (bool, error) {
-	result, err := offerScript.Run(ctx, s.client,
-		[]string{storeKey("driver-lock", driverID), storeKey("offer", rideID)},
-		rideID, driverID, offerTTL.Milliseconds(),
-	).Int()
-	return result == 1, err
 }
 
 func (s *RedisRideStore) Ready(ctx context.Context) error { return s.client.Ping(ctx).Err() }

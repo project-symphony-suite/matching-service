@@ -124,16 +124,19 @@ func requestRide(w http.ResponseWriter, r *http.Request, locationClient Location
 	ride := Ride{ID: hex.EncodeToString(id[:]), UserID: input.UserID, Status: "requested"}
 	if candidates, err := locationClient.Nearby(r.Context(), *input.PickupLat, *input.PickupLng); err == nil && len(candidates) > 0 {
 		for _, candidate := range eligibleCandidates(candidates) {
-			claimed, err := store.Offer(r.Context(), ride.ID, candidate.DriverID)
+			matched := ride
+			matched.Status = "matched"
+			matched.DriverID = candidate.DriverID
+			err := store.Create(r.Context(), matched)
+			if errors.Is(err, errDriverBusy) {
+				continue
+			}
 			if err != nil {
-				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "matching_store_unavailable"})
+				writeStoreError(w, err)
 				return
 			}
-			if claimed {
-				ride.Status = "matched"
-				ride.DriverID = candidate.DriverID
-				break
-			}
+			writeJSON(w, http.StatusCreated, matched)
+			return
 		}
 	}
 	if err := store.Create(r.Context(), ride); err != nil {

@@ -32,14 +32,14 @@ HTTP_ADDR=:8080 go run ./cmd/matching-service
 - `GET /metrics`: Prometheus text format
 - `POST /v1/rides/request`: JSON `{ "userId", "pickupLat", "pickupLng" }` creates a ride and marks it matched when a nearby driver is found; otherwise it remains requested. Send one JSON object with a nonblank user ID and both numeric coordinates. Zero is valid. Missing or null coordinates and trailing content return 400 before matching.
 - `GET /v1/rides/{id}`: reads current ride state.
-- `POST /v1/rides/{id}/accept`: transitions requested to matched.
+- `POST /v1/rides/{id}/accept`: requires a live offer and a driver lock owned by this requested ride. Missing, expired or reassigned offers return 409.
 - `POST /v1/rides/{id}/cancel`: transitions requested to cancelled.
 
 All responses include a generated `X-Request-ID`; request logs use structured JSON.
 
 Matching ignores empty or whitespace-padded driver IDs and missing or invalid distances. Each driver is tried once at its nearest reported distance within 0–5 km inclusive.
 
-Ride state expires after five minutes. An atomic Redis script claims a driver and records an offer for 30 seconds; competing requests try the next candidate. Redis failures return `503` rather than assigning a driver without a lock. Keys use `ps:matching:` and hashed identifiers. This adapter targets the local standalone Redis instance; Redis Cluster would require colocated script keys.
+Ride state expires after five minutes. An atomic Redis script creates the ride together with its 30-second driver lock and offer. A lost response never triggers an unlock. Cancellation releases only a reservation still owned by the ride; competing requests try the next candidate. Redis failures return `503` rather than assigning a driver without a lock. Keys use `ps:matching:` and hashed identifiers. This adapter targets the local standalone Redis instance; Redis Cluster would require colocated script keys.
 
 ## Quality gates
 
