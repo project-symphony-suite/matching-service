@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -112,7 +113,7 @@ func (fakeLocationClient) Nearby(context.Context, float64, float64) ([]Candidate
 type candidateLocationClient struct{}
 
 func (candidateLocationClient) Nearby(context.Context, float64, float64) ([]Candidate, error) {
-	return []Candidate{{DriverID: "driver-1", DistanceKM: 0.4}, {DriverID: "driver-2", DistanceKM: 1.2}}, nil
+	return []Candidate{{DriverID: "driver-1", DistanceKM: new(0.4)}, {DriverID: "driver-2", DistanceKM: new(1.2)}}, nil
 }
 
 func TestRideRequestSelectsNearestDriver(t *testing.T) {
@@ -190,5 +191,23 @@ func TestRideRequestRequiresOneCompletePickup(t *testing.T) {
 	}
 	if got := post(zero + " \n"); got != http.StatusCreated || len(store.rides) != 1 || len(store.locks) != 1 {
 		t.Fatalf("explicit zero pickup: status %d, rides %d, offers %d", got, len(store.rides), len(store.locks))
+	}
+}
+
+func TestEligibleCandidates(t *testing.T) {
+	var items []Candidate
+	if err := json.Unmarshal([]byte(`[
+        {}, {"driverId":"missing"}, {"driverId":"null","distanceKm":null},
+        {"driverId":" ","distanceKm":0}, {"driverId":"negative","distanceKm":-1},
+        {"driverId":"outside","distanceKm":5.01}, {"driverId":"edge","distanceKm":5},
+        {"driverId":"near","distanceKm":4}, {"driverId":"near","distanceKm":0},
+        {"driverId":"near","distanceKm":1}
+    ]`), &items); err != nil {
+		t.Fatal(err)
+	}
+	items = append(items, Candidate{DriverID: "invalid", DistanceKM: new(math.NaN())})
+	got := eligibleCandidates(items)
+	if len(got) != 2 || got[0].DriverID != "near" || *got[0].DistanceKM != 0 || got[1].DriverID != "edge" {
+		t.Fatalf("unexpected candidates: %v", got)
 	}
 }

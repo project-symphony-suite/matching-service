@@ -37,6 +37,8 @@ HTTP_ADDR=:8080 go run ./cmd/matching-service
 
 All responses include a generated `X-Request-ID`; request logs use structured JSON.
 
+Matching ignores empty or whitespace-padded driver IDs and missing or invalid distances. Each driver is tried once at its nearest reported distance within 0–5 km inclusive.
+
 Ride state expires after five minutes. An atomic Redis script claims a driver and records an offer for 30 seconds; competing requests try the next candidate. Redis failures return `503` rather than assigning a driver without a lock. Keys use `ps:matching:` and hashed identifiers. This adapter targets the local standalone Redis instance; Redis Cluster would require colocated script keys.
 
 ## Quality gates
