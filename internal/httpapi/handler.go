@@ -100,14 +100,17 @@ func NewHandlerWithDependencies(locationClient LocationClient, store RideStore) 
 
 func requestRide(w http.ResponseWriter, r *http.Request, locationClient LocationClient, store RideStore) {
 	var input struct {
-		UserID    string  `json:"userId"`
-		PickupLat float64 `json:"pickupLat"`
-		PickupLng float64 `json:"pickupLng"`
+		UserID    string   `json:"userId"`
+		PickupLat *float64 `json:"pickupLat"`
+		PickupLng *float64 `json:"pickupLng"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 8192)
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&input); err != nil || input.UserID == "" || len(input.UserID) > 100 || input.PickupLat < -90 || input.PickupLat > 90 || input.PickupLng < -180 || input.PickupLng > 180 {
+	if err := decoder.Decode(&input); err != nil || decoder.Decode(new(any)) != io.EOF ||
+		strings.TrimSpace(input.UserID) == "" || len(input.UserID) > 100 ||
+		input.PickupLat == nil || *input.PickupLat < -90 || *input.PickupLat > 90 ||
+		input.PickupLng == nil || *input.PickupLng < -180 || *input.PickupLng > 180 {
 		writeJSON(w, 400, map[string]string{"error": "invalid_ride_request"})
 		return
 	}
@@ -117,7 +120,7 @@ func requestRide(w http.ResponseWriter, r *http.Request, locationClient Location
 		return
 	}
 	ride := Ride{ID: hex.EncodeToString(id[:]), UserID: input.UserID, Status: "requested"}
-	if candidates, err := locationClient.Nearby(r.Context(), input.PickupLat, input.PickupLng); err == nil && len(candidates) > 0 {
+	if candidates, err := locationClient.Nearby(r.Context(), *input.PickupLat, *input.PickupLng); err == nil && len(candidates) > 0 {
 		sort.Slice(candidates, func(i, j int) bool { return candidates[i].DistanceKM < candidates[j].DistanceKM })
 		for _, candidate := range candidates {
 			claimed, err := store.Offer(r.Context(), ride.ID, candidate.DriverID)
