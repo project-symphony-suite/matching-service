@@ -2,17 +2,20 @@ package main
 
 import (
 	"context"
+	"crypto/elliptic"
+	"encoding/base64"
+	"fmt"
 	"go.uber.org/goleak"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 )
 
 func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
 func TestStartup(t *testing.T) {
-	t.Setenv("JWT_SECRET", strings.Repeat("x", 32))
+	curve := elliptic.P256().Params()
+	t.Setenv("JWT_JWKS", fmt.Sprintf(`{"keys":[{"kid":"test","kty":"EC","crv":"P-256","x":"%s","y":"%s"}]}`, base64.RawURLEncoding.EncodeToString(curve.Gx.Bytes()), base64.RawURLEncoding.EncodeToString(curve.Gy.Bytes())))
 	t.Setenv("HTTP_ADDR", "bad")
 	if run(t.Context(), slog.Default()) == nil {
 		t.Fatal("accepted invalid address")

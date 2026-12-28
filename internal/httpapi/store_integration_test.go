@@ -55,7 +55,7 @@ func TestRedisRideStoreSharesOffersTransitionsAndExpiry(t *testing.T) {
 	if _, err := second.Get(ctx, id+"-missing"); !errors.Is(err, errRideNotFound) {
 		t.Fatal(err)
 	}
-	if _, err := second.Transition(ctx, id+"-missing", "matched"); !errors.Is(err, errRideNotFound) {
+	if _, err := second.Transition(ctx, id+"-missing", "matched", driver); !errors.Is(err, errRideNotFound) {
 		t.Fatal(err)
 	}
 	other := Ride{ID: id + "-other", Status: "requested", DriverID: driver}
@@ -68,10 +68,23 @@ func TestRedisRideStoreSharesOffersTransitionsAndExpiry(t *testing.T) {
 	if ttl, err := first.client.TTL(ctx, storeKey("offer", id)).Result(); err != nil || ttl <= 0 || ttl > offerTTL {
 		t.Fatalf("offer TTL = %v, %v", ttl, err)
 	}
-	if ride, err := second.Transition(ctx, id, "matched"); err != nil || ride.Status != "matched" || ride.DriverID != driver {
+	for _, caller := range []actor{{"synthetic", "guest"}, {driver, "driver"}} {
+		if _, err := second.Visible(ctx, id, caller); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, status := range []string{"matched", "cancelled"} {
+		if _, err := second.Transition(ctx, id, status, "stranger"); !errors.Is(err, errRideNotFound) {
+			t.Fatal("foreign transition", err)
+		}
+	}
+	if _, err := second.Visible(ctx, id, actor{"stranger", "guest"}); !errors.Is(err, errRideNotFound) {
+		t.Fatal("foreign read", err)
+	}
+	if ride, err := second.Transition(ctx, id, "matched", driver); err != nil || ride.Status != "matched" || ride.DriverID != driver {
 		t.Fatalf("transition = %+v, %v", ride, err)
 	}
-	if _, err := first.Transition(ctx, id, "cancelled"); !errors.Is(err, errRideConflict) {
+	if _, err := first.Transition(ctx, id, "cancelled", "synthetic"); !errors.Is(err, errRideConflict) {
 		t.Fatalf("duplicate transition error = %v", err)
 	}
 	if err := first.client.PExpire(ctx, storeKey("driver-lock", driver), 100*time.Millisecond).Err(); err != nil {
@@ -89,7 +102,10 @@ func TestRedisRideStoreSharesOffersTransitionsAndExpiry(t *testing.T) {
 	if err := first.client.Del(ctx, storeKey("offer", other.ID)).Err(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := second.Transition(ctx, other.ID, "matched"); !errors.Is(err, errRideConflict) {
+	if _, err := second.Visible(ctx, other.ID, actor{driver, "driver"}); !errors.Is(err, errRideNotFound) {
+		t.Fatal("expired offer visible", err)
+	}
+	if _, err := second.Transition(ctx, other.ID, "matched", driver); !errors.Is(err, errRideConflict) {
 		t.Fatal("expired offer accepted")
 	}
 }
@@ -121,7 +137,7 @@ func TestRedisAmbiguousCreateAndReassignedDriver(t *testing.T) {
 	first, second := connect(), connect()
 	id := fmt.Sprintf("timeout-%d", time.Now().UnixNano())
 	driver := id + "-driver"
-	ride := Ride{ID: id, Status: "requested", DriverID: driver}
+	ride := Ride{ID: id, UserID: "synthetic", Status: "requested", DriverID: driver}
 	other := Ride{ID: id + "-new", Status: "requested", DriverID: driver}
 	t.Cleanup(func() {
 		keys := append(rideKeys(id, driver), rideKeys(other.ID, driver)...)
@@ -152,13 +168,13 @@ func TestRedisAmbiguousCreateAndReassignedDriver(t *testing.T) {
 	if err := second.Create(ctx, other); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := first.Transition(ctx, id, "matched"); !errors.Is(err, errRideConflict) {
+	if _, err := first.Transition(ctx, id, "matched", driver); !errors.Is(err, errRideConflict) {
 		t.Fatal("accepted stale reservation")
 	}
-	if _, err := first.Transition(ctx, id, "cancelled"); err != nil {
+	if _, err := first.Transition(ctx, id, "cancelled", "synthetic"); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := second.Transition(ctx, other.ID, "matched"); err != nil || got.DriverID != driver {
+	if got, err := second.Transition(ctx, other.ID, "matched", driver); err != nil || got.DriverID != driver {
 		t.Fatalf("lost competing reservation %v %v", got, err)
 	}
 }

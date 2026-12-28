@@ -30,9 +30,11 @@ HTTP_ADDR=:8080 go run ./cmd/matching-service
 - `GET /health`: process health
 - `GET /ready`: process readiness
 - `GET /metrics`: Prometheus text format
-- `POST /v1/rides/request`: JSON `{ "userId", "pickupLat", "pickupLng" }` creates a ride and marks it matched when a nearby driver is found; otherwise it remains requested. Send one JSON object with a nonblank user ID and both numeric coordinates. Zero is valid. Missing or null coordinates and trailing content return 400 before matching.
+Configure `JWT_JWKS` with the same trusted public P-256 keys as Gateway. No signing key belongs in Matching. All ride routes require a bearer token. Guests can request, read and cancel only their own rides. Drivers can read live offers and accepted assignments and accept only their own live offers. Missing or invalid credentials return 401, disallowed roles and conflicting user IDs return 403, and inaccessible records return 404.
+
+- `POST /v1/rides/request`: JSON `{ "userId", "pickupLat", "pickupLng" }` creates a requested ride. A nearby driver receives a temporary offer. Only acceptance changes the status to matched. Send one JSON object with a nonblank user ID and both numeric coordinates. Zero is valid. Missing or null coordinates and trailing content return 400 before matching.
 - `GET /v1/rides/{id}`: reads current ride state.
-- `POST /v1/rides/{id}/accept`: requires a live offer and a driver lock owned by this requested ride. Missing, expired or reassigned offers return 409.
+- `POST /v1/rides/{id}/accept`: requires a live offer and a driver lock owned by this requested ride. Expired offers for the assigned driver return 409. A different driver receives 404.
 - `POST /v1/rides/{id}/cancel`: transitions requested to cancelled.
 
 All responses include a generated `X-Request-ID`; request logs use structured JSON.

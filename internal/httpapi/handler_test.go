@@ -83,7 +83,7 @@ func TestRequestIDIsGenerated(t *testing.T) {
 func TestRideRequestLifecycle(t *testing.T) {
 	handler := NewHandlerWithLocationClient(fakeLocationClient{})
 	created := httptest.NewRecorder()
-	handler.ServeHTTP(created, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/rides/request", strings.NewReader(`{"userId":"rider-1","pickupLat":37.7,"pickupLng":-122.4}`)))
+	handler.ServeHTTP(created, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/rides/request", strings.NewReader(`{"userId":"rider","pickupLat":37.7,"pickupLng":-122.4}`)))
 	if created.Code != http.StatusCreated {
 		t.Fatalf("create status = %d, body=%s", created.Code, created.Body.String())
 	}
@@ -93,7 +93,7 @@ func TestRideRequestLifecycle(t *testing.T) {
 	}
 	accepted := httptest.NewRecorder()
 	handler.ServeHTTP(accepted, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/rides/"+ride.ID+"/accept", nil))
-	if accepted.Code != http.StatusConflict || strings.Contains(accepted.Body.String(), "matched") {
+	if accepted.Code != http.StatusNotFound || strings.Contains(accepted.Body.String(), "matched") {
 		t.Fatalf("accept status = %d, body=%s", accepted.Code, accepted.Body.String())
 	}
 	duplicate := httptest.NewRecorder()
@@ -117,12 +117,12 @@ func (candidateLocationClient) Nearby(context.Context, float64, float64) ([]Cand
 
 func TestRideRequestSelectsNearestDriver(t *testing.T) {
 	response := httptest.NewRecorder()
-	NewHandlerWithLocationClient(candidateLocationClient{}).ServeHTTP(response, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/rides/request", strings.NewReader(`{"userId":"rider-2","pickupLat":1,"pickupLng":2}`)))
+	NewHandlerWithLocationClient(candidateLocationClient{}).ServeHTTP(response, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/rides/request", strings.NewReader(`{"userId":"rider","pickupLat":1,"pickupLng":2}`)))
 	var ride Ride
 	if err := json.Unmarshal(response.Body.Bytes(), &ride); err != nil {
 		t.Fatal(err)
 	}
-	if ride.Status != "matched" || ride.DriverID != "driver-1" {
+	if ride.Status != "requested" || ride.DriverID != "driver-1" {
 		t.Fatalf("ride = %+v, want nearest driver", ride)
 	}
 }
@@ -214,11 +214,11 @@ func TestEligibleCandidates(t *testing.T) {
 func TestMemoryReservationOwnership(t *testing.T) {
 	ctx := t.Context()
 	store := NewMemoryRideStore()
-	ride := Ride{ID: "a", Status: "requested", DriverID: "driver"}
+	ride := Ride{ID: "a", Status: "requested", DriverID: "driver", UserID: "rider"}
 	if err := store.Create(ctx, ride); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := store.Transition(ctx, ride.ID, "matched"); err != nil || got.DriverID != "driver" {
+	if got, err := store.Transition(ctx, ride.ID, "matched", "driver"); err != nil || got.DriverID != "driver" {
 		t.Fatalf("reservation: %v %v", got, err)
 	}
 	if err := store.Create(ctx, Ride{ID: "invalid", Status: "matched"}); !errors.Is(err, errRideConflict) {
@@ -229,24 +229,37 @@ func TestMemoryReservationOwnership(t *testing.T) {
 func TestCancelReleasesOnlyOwnReservation(t *testing.T) {
 	ctx := t.Context()
 	store := NewMemoryRideStore()
-	ride := Ride{ID: "a", Status: "requested", DriverID: "driver"}
+	ride := Ride{ID: "a", Status: "requested", DriverID: "driver", UserID: "rider"}
 	if err := store.Create(ctx, ride); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Create(ctx, ride); !errors.Is(err, errRideConflict) {
 		t.Fatal("duplicate overwrote reservation")
 	}
-	if got, err := store.Transition(ctx, ride.ID, "cancelled"); err != nil || got.DriverID != "" {
+	if got, err := store.Transition(ctx, ride.ID, "cancelled", "rider"); err != nil || got.DriverID != "" {
 		t.Fatalf("cancel: %v %v", got, err)
 	}
 	ride.ID = "b"
 	if err := store.Create(ctx, ride); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Transition(ctx, "a", "cancelled"); !errors.Is(err, errRideConflict) {
+	if _, err := store.Transition(ctx, "a", "cancelled", "rider"); !errors.Is(err, errRideConflict) {
 		t.Fatal("stale cancellation succeeded")
 	}
-	if got, err := store.Transition(ctx, "b", "matched"); err != nil || got.DriverID != "driver" {
+	if got, err := store.Transition(ctx, "b", "matched", "driver"); err != nil || got.DriverID != "driver" {
 		t.Fatalf("lost reservation: %v %v", got, err)
 	}
+}
+
+func NewHandler() http.Handler { return NewHandlerWithLocationClient(fakeLocationClient{}) }
+func NewHandlerWithLocationClient(client LocationClient) http.Handler {
+	return NewHandlerWithDependencies(client, NewMemoryRideStore())
+}
+func NewHandlerWithDependencies(client LocationClient, store RideStore) http.Handler {
+	return newHandler(client, store, func(r *http.Request) (actor, int) {
+		if strings.HasSuffix(r.URL.Path, "/accept") {
+			return actor{"driver", "driver"}, 200
+		}
+		return actor{"rider", "guest"}, 200
+	})
 }
