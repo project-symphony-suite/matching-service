@@ -46,9 +46,13 @@ func run(ctx context.Context, logger *slog.Logger) error {
 		}()
 		store = redisStore
 	}
+	handler, err := httpapi.NewHandlerWithRideStore(store)
+	if err != nil {
+		return err
+	}
 	server := &http.Server{
 		Addr:              cfg.HTTPAddr,
-		Handler:           requestLogging(logger, httpapi.NewHandlerWithRideStore(store)),
+		Handler:           requestLogging(logger, handler),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: time.Minute,
 	}

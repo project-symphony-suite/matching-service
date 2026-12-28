@@ -28,7 +28,8 @@ var (
 type RideStore interface {
 	Create(context.Context, Ride) error
 	Get(context.Context, string) (Ride, error)
-	Transition(context.Context, string, string) (Ride, error)
+	Visible(context.Context, string, actor) (Ride, error)
+	Transition(context.Context, string, string, string) (Ride, error)
 
 	Ready(context.Context) error
 }
@@ -83,11 +84,14 @@ func (s *memoryRideStore) Get(_ context.Context, id string) (Ride, error) {
 	return ride, nil
 }
 
-func (s *memoryRideStore) Transition(_ context.Context, id, status string) (Ride, error) {
+func (s *memoryRideStore) Transition(_ context.Context, id, status, subject string) (Ride, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ride, ok := s.rides[id]
 	if !ok {
+		return Ride{}, errRideNotFound
+	}
+	if subject == "" || (status == "cancelled" && ride.UserID != subject) || (status == "matched" && ride.DriverID != subject) {
 		return Ride{}, errRideNotFound
 	}
 	if ride.Status != "requested" {
@@ -193,6 +197,8 @@ var transitionScript = redis.NewScript(`
 local data = redis.call('GET', KEYS[1])
 if not data then return {0, ''} end
 local ride = cjson.decode(data)
+if ARGV[4] == '' or (ARGV[1] == 'cancelled' and ride.userId ~= ARGV[4])
+  or (ARGV[1] == 'matched' and ride.driverId ~= ARGV[4]) then return {0, ''} end
 if ride.status ~= 'requested' then return {1, ''} end
 local owned = ride.driverId and ride.driverId == ARGV[2]
   and redis.call('GET', KEYS[2]) == ARGV[3]
@@ -208,13 +214,13 @@ redis.call('SET', KEYS[1], updated, 'KEEPTTL')
 return {2, updated}
 `)
 
-func (s *RedisRideStore) Transition(ctx context.Context, id, status string) (Ride, error) {
+func (s *RedisRideStore) Transition(ctx context.Context, id, status, subject string) (Ride, error) {
 	// Resolve the hashed driver key; the script rechecks both ownership directions.
 	current, err := s.Get(ctx, id)
 	if err != nil {
 		return Ride{}, err
 	}
-	result, err := transitionScript.Run(ctx, s.client, rideKeys(id, current.DriverID), status, current.DriverID, id).Slice()
+	result, err := transitionScript.Run(ctx, s.client, rideKeys(id, current.DriverID), status, current.DriverID, id, subject).Slice()
 	if err != nil {
 		return Ride{}, err
 	}
@@ -240,3 +246,46 @@ func (s *RedisRideStore) Transition(ctx context.Context, id, status string) (Rid
 }
 
 func (s *RedisRideStore) Ready(ctx context.Context) error { return s.client.Ping(ctx).Err() }
+
+func (s *memoryRideStore) Visible(_ context.Context, id string, caller actor) (Ride, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ride, ok := s.rides[id]
+	if ok && caller.subject != "" {
+		if caller.role == "guest" && ride.UserID == caller.subject {
+			return ride, nil
+		}
+		if caller.role == "driver" && ride.DriverID == caller.subject {
+			lock := s.locks[ride.DriverID]
+			if ride.Status == "matched" || (ride.Status == "requested" && lock.rideID == id && lock.expires.After(time.Now())) {
+				return ride, nil
+			}
+		}
+	}
+	return Ride{}, errRideNotFound
+}
+
+var visibleScript = redis.NewScript(`
+local data=redis.call('GET',KEYS[1])
+if not data or ARGV[2]=='' then return nil end
+local ride=cjson.decode(data)
+if ARGV[1]=='guest' and ride.userId==ARGV[2] then return data end
+if ARGV[1]=='driver' and ride.driverId==ARGV[2] then
+ if ride.status=='matched' then return data end
+ if ride.status=='requested' and redis.call('GET',KEYS[2])==ride.id and redis.call('GET',KEYS[3])==ARGV[2] then return data end
+end
+return nil
+`)
+
+func (s *RedisRideStore) Visible(ctx context.Context, id string, caller actor) (Ride, error) {
+	data, err := visibleScript.Run(ctx, s.client, rideKeys(id, caller.subject), caller.role, caller.subject).Text()
+	if errors.Is(err, redis.Nil) {
+		return Ride{}, errRideNotFound
+	}
+	if err != nil {
+		return Ride{}, err
+	}
+	var ride Ride
+	err = json.Unmarshal([]byte(data), &ride)
+	return ride, err
+}

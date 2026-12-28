@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,8 +36,9 @@ type LocationClient interface {
 	Nearby(context.Context, float64, float64) ([]Candidate, error)
 }
 type httpLocationClient struct {
-	baseURL string
-	client  *http.Client
+	baseURL    string
+	credential string
+	client     *http.Client
 }
 
 func (c httpLocationClient) Nearby(ctx context.Context, lat, lng float64) ([]Candidate, error) {
@@ -45,6 +47,7 @@ func (c httpLocationClient) Nearby(ctx context.Context, lat, lng float64) ([]Can
 	if err != nil {
 		return nil, err
 	}
+	req.Header.Set("Authorization", "Bearer "+c.credential)
 	response, err := c.client.Do(req)
 	if err != nil {
 		return nil, err
@@ -69,20 +72,25 @@ func (c httpLocationClient) Nearby(ctx context.Context, lat, lng float64) ([]Can
 	return payload.Items, nil
 }
 
-func NewHandler() http.Handler {
-	return NewHandlerWithRideStore(NewMemoryRideStore())
+// NewHandlerWithRideStore fails startup without trusted public keys.
+func NewHandlerWithRideStore(store RideStore) (http.Handler, error) {
+	keys, err := loadKeys(os.Getenv("JWT_JWKS"))
+	if err != nil {
+		return nil, err
+	}
+	credential := os.Getenv("LOCATION_LOOKUP_TOKEN")
+	if !regexp.MustCompile("^[A-Za-z0-9_-]{43,128}$").MatchString(credential) {
+		return nil, errors.New("invalid LOCATION_LOOKUP_TOKEN")
+	}
+	location := httpLocationClient{
+		baseURL:    strings.TrimRight(envOr("LOCATION_SERVICE_URL", "http://location-service:8080"), "/"),
+		credential: credential,
+		client:     &http.Client{Timeout: 1500 * time.Millisecond, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+	}
+	return newHandler(location, store, keys.verify), nil
 }
 
-func NewHandlerWithLocationClient(locationClient LocationClient) http.Handler {
-	return NewHandlerWithDependencies(locationClient, NewMemoryRideStore())
-}
-
-// NewHandlerWithRideStore wires the configured Location client and matching state store.
-func NewHandlerWithRideStore(store RideStore) http.Handler {
-	return NewHandlerWithDependencies(httpLocationClient{baseURL: strings.TrimRight(envOr("LOCATION_SERVICE_URL", "http://location-service:8080"), "/"), client: &http.Client{Timeout: 1500 * time.Millisecond}}, store)
-}
-
-func NewHandlerWithDependencies(locationClient LocationClient, store RideStore) http.Handler {
+func newHandler(locationClient LocationClient, store RideStore, auth authenticate) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", statusHandler)
 	mux.HandleFunc("GET /ready", func(w http.ResponseWriter, r *http.Request) {
@@ -93,14 +101,16 @@ func NewHandlerWithDependencies(locationClient LocationClient, store RideStore) 
 		statusHandler(w, r)
 	})
 	mux.HandleFunc("GET /metrics", metricsHandler)
-	mux.HandleFunc("POST /v1/rides/request", func(w http.ResponseWriter, r *http.Request) { requestRide(w, r, locationClient, store) })
-	mux.HandleFunc("GET /v1/rides/{id}", getRide(store))
-	mux.HandleFunc("POST /v1/rides/{id}/accept", transitionRide(store, "matched"))
-	mux.HandleFunc("POST /v1/rides/{id}/cancel", transitionRide(store, "cancelled"))
+	mux.HandleFunc("POST /v1/rides/request", auth.require("guest", func(w http.ResponseWriter, r *http.Request, caller actor) {
+		requestRide(w, r, locationClient, store, caller)
+	}))
+	mux.HandleFunc("GET /v1/rides/{id}", auth.require("", getRide(store)))
+	mux.HandleFunc("POST /v1/rides/{id}/accept", auth.require("driver", transitionRide(store, "matched")))
+	mux.HandleFunc("POST /v1/rides/{id}/cancel", auth.require("guest", transitionRide(store, "cancelled")))
 	return requestIDMiddleware(mux)
 }
 
-func requestRide(w http.ResponseWriter, r *http.Request, locationClient LocationClient, store RideStore) {
+func requestRide(w http.ResponseWriter, r *http.Request, locationClient LocationClient, store RideStore, caller actor) {
 	var input struct {
 		UserID    string   `json:"userId"`
 		PickupLat *float64 `json:"pickupLat"`
@@ -116,18 +126,22 @@ func requestRide(w http.ResponseWriter, r *http.Request, locationClient Location
 		writeJSON(w, 400, map[string]string{"error": "invalid_ride_request"})
 		return
 	}
+	if input.UserID != caller.subject {
+		writeJSON(w, 403, map[string]string{"error": "forbidden"})
+		return
+	}
 	var id [16]byte
 	if _, err := rand.Read(id[:]); err != nil {
 		writeJSON(w, 500, map[string]string{"error": "id_generation_failed"})
 		return
 	}
-	ride := Ride{ID: hex.EncodeToString(id[:]), UserID: input.UserID, Status: "requested"}
+	ride := Ride{ID: hex.EncodeToString(id[:]), UserID: caller.subject, Status: "requested"}
 	if candidates, err := locationClient.Nearby(r.Context(), *input.PickupLat, *input.PickupLng); err == nil && len(candidates) > 0 {
 		for _, candidate := range eligibleCandidates(candidates) {
-			matched := ride
-			matched.Status = "matched"
-			matched.DriverID = candidate.DriverID
-			err := store.Create(r.Context(), matched)
+			offer := ride
+
+			offer.DriverID = candidate.DriverID
+			err := store.Create(r.Context(), offer)
 			if errors.Is(err, errDriverBusy) {
 				continue
 			}
@@ -135,7 +149,7 @@ func requestRide(w http.ResponseWriter, r *http.Request, locationClient Location
 				writeStoreError(w, err)
 				return
 			}
-			writeJSON(w, http.StatusCreated, matched)
+			writeJSON(w, http.StatusCreated, offer)
 			return
 		}
 	}
@@ -176,9 +190,9 @@ func envOr(key, fallback string) string {
 	}
 	return fallback
 }
-func getRide(store RideStore) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		ride, err := store.Get(r.Context(), r.PathValue("id"))
+func getRide(store RideStore) rideAction {
+	return func(w http.ResponseWriter, r *http.Request, caller actor) {
+		ride, err := store.Visible(r.Context(), r.PathValue("id"), caller)
 		if err != nil {
 			writeStoreError(w, err)
 			return
@@ -186,9 +200,9 @@ func getRide(store RideStore) http.HandlerFunc {
 		writeJSON(w, http.StatusOK, ride)
 	}
 }
-func transitionRide(store RideStore, status string) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		ride, err := store.Transition(r.Context(), r.PathValue("id"), status)
+func transitionRide(store RideStore, status string) rideAction {
+	return func(w http.ResponseWriter, r *http.Request, caller actor) {
+		ride, err := store.Transition(r.Context(), r.PathValue("id"), status, caller.subject)
 		if err != nil {
 			writeStoreError(w, err)
 			return

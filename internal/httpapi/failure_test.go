@@ -14,13 +14,16 @@ func TestLocationResponses(t *testing.T) {
 		body    string
 		success bool
 	}{{502, "", false}, {200, "{", false}, {200, "{\"items\":[{}]}", true}} {
-		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+			if request.Header.Get("Authorization") != "Bearer synthetic" {
+				t.Error("missing workload token")
+			}
 			w.WriteHeader(tc.code)
 			if _, err := io.WriteString(w, tc.body); err != nil {
 				t.Error(err)
 			}
 		}))
-		client := httpLocationClient{s.URL, s.Client()}
+		client := httpLocationClient{baseURL: s.URL, credential: "synthetic", client: s.Client()}
 		items, err := client.Nearby(t.Context(), 0, 0)
 		s.Close()
 		if tc.success != (err == nil) || tc.success && len(items) != 1 {
@@ -30,7 +33,7 @@ func TestLocationResponses(t *testing.T) {
 			t.Fatal("closed server succeeded")
 		}
 	}
-	client := httpLocationClient{"bad://%", http.DefaultClient}
+	client := httpLocationClient{baseURL: "bad://%", client: http.DefaultClient}
 	if _, err := client.Nearby(t.Context(), 0, 0); err == nil {
 		t.Fatal("invalid url succeeded")
 	}
@@ -38,10 +41,10 @@ func TestLocationResponses(t *testing.T) {
 func TestGetRideAndInvalidInput(t *testing.T) {
 	t.Setenv("LOCATION_SERVICE_URL", "http://example.test")
 	store := NewMemoryRideStore()
-	if err := store.Create(t.Context(), Ride{ID: "id", Status: "requested"}); err != nil {
+	if err := store.Create(t.Context(), Ride{ID: "id", UserID: "rider", Status: "requested"}); err != nil {
 		t.Fatal(err)
 	}
-	h := NewHandlerWithRideStore(store)
+	h := NewHandlerWithDependencies(fakeLocationClient{}, store)
 	for _, tc := range []struct {
 		method, path, body string
 		want               int
