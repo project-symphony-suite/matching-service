@@ -15,6 +15,7 @@ import (
 func TestMain(m *testing.M) { goleak.VerifyTestMain(m) }
 func TestStartup(t *testing.T) {
 	curve := elliptic.P256().Params()
+	t.Setenv("LOCATION_LOOKUP_TOKEN", "temporary_lookup_token_for_synthetic_tests_only")
 	t.Setenv("JWT_JWKS", fmt.Sprintf(`{"keys":[{"kid":"test","kty":"EC","crv":"P-256","x":"%s","y":"%s"}]}`, base64.RawURLEncoding.EncodeToString(curve.Gx.Bytes()), base64.RawURLEncoding.EncodeToString(curve.Gy.Bytes())))
 	t.Setenv("HTTP_ADDR", "bad")
 	if run(t.Context(), slog.Default()) == nil {

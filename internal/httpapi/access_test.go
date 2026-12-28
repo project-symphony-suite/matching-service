@@ -43,6 +43,15 @@ func TestRideAuthorization(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("JWT_JWKS", string(raw))
+	t.Setenv("LOCATION_LOOKUP_TOKEN", "")
+	if _, err := NewHandlerWithRideStore(NewMemoryRideStore()); err == nil {
+		t.Fatal("missing workload token accepted")
+	}
+	t.Setenv("LOCATION_LOOKUP_TOKEN", strings.Repeat("x", 43))
+	if _, err := NewHandlerWithRideStore(NewMemoryRideStore()); err != nil {
+		t.Fatal(err)
+	}
 	keys, err := loadKeys(string(raw))
 	if err != nil {
 		t.Fatal(err)

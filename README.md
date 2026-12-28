@@ -86,3 +86,5 @@ Use a full Git checkout for history scanning. Docker pulls Trivy 0.69.3 automati
 ## Runtime safety checks
 
 Install NilAway with `go install go.uber.org/nilaway/cmd/nilaway@v0.0.0-20261223161700-00f5cfdb2c05`. Run `make check test-integration` for Staticcheck, context propagation, error handling, nil analysis, race and goroutine leak detection. Integration tests require 80% statement and instrumented line coverage. Go coverage profiles report statement blocks and do not measure branch coverage.
+
+Configure `LOCATION_LOOKUP_TOKEN` with the same dedicated 43–128 character random base64url credential as Location. Matching sends it only to the configured Location endpoint and refuses redirects.

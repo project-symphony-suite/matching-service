@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,8 +36,9 @@ type LocationClient interface {
 	Nearby(context.Context, float64, float64) ([]Candidate, error)
 }
 type httpLocationClient struct {
-	baseURL string
-	client  *http.Client
+	baseURL    string
+	credential string
+	client     *http.Client
 }
 
 func (c httpLocationClient) Nearby(ctx context.Context, lat, lng float64) ([]Candidate, error) {
@@ -45,6 +47,7 @@ func (c httpLocationClient) Nearby(ctx context.Context, lat, lng float64) ([]Can
 	if err != nil {
 		return nil, err
 	}
+	req.Header.Set("Authorization", "Bearer "+c.credential)
 	response, err := c.client.Do(req)
 	if err != nil {
 		return nil, err
@@ -75,7 +78,16 @@ func NewHandlerWithRideStore(store RideStore) (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newHandler(httpLocationClient{baseURL: strings.TrimRight(envOr("LOCATION_SERVICE_URL", "http://location-service:8080"), "/"), client: &http.Client{Timeout: 1500 * time.Millisecond}}, store, keys.verify), nil
+	credential := os.Getenv("LOCATION_LOOKUP_TOKEN")
+	if !regexp.MustCompile("^[A-Za-z0-9_-]{43,128}$").MatchString(credential) {
+		return nil, errors.New("invalid LOCATION_LOOKUP_TOKEN")
+	}
+	location := httpLocationClient{
+		baseURL:    strings.TrimRight(envOr("LOCATION_SERVICE_URL", "http://location-service:8080"), "/"),
+		credential: credential,
+		client:     &http.Client{Timeout: 1500 * time.Millisecond, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+	}
+	return newHandler(location, store, keys.verify), nil
 }
 
 func newHandler(locationClient LocationClient, store RideStore, auth authenticate) http.Handler {
